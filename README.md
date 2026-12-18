@@ -109,6 +109,8 @@ Key settings:
 - `http_action_idle_polls` — consecutive checks showing no progress before an upload is declared stuck (default 3, ~8 s apart)
 - `confirm_path` — path used to ask the server whether an image already arrived, after a stall swallowed the modem's reply (default `/annotate/specific/{name}`, where `{name}` is the name the server files it under — `<stem>.jpg` when `webp_compress` is on). Prevents re-sending an image that was in fact delivered; set to `""` to disable
 
+- `modem_lock_path` — path of a lock file (e.g. `/run/rodent-client/modem.lock`) that lets another program on the Pi, such as the RodentCam diagnosis console, use the modem *between* the uploader's jobs instead of needing it stopped. The uploader holds an `flock` only while it is working (an upload, an SMS check, a bearer retry) and releases it for its idle sleep, which is most of the time; the other program takes the same lock for its short signal / GPS / SMS commands. Two programs must never send AT commands at once — replies interleave and an HTTP POST or SMS prompt cannot be interrupted. If the lock is not obtained within 60 s (the other program is wedged) the uploader carries on without it rather than stall an upload. Default `""` = off, i.e. exactly the previous behaviour
+
 **GSM**
 - `gsm_device` — serial port: `/dev/serial0` for GPIO UART mode, `/dev/ttyUSB0` for USB mode (see `docs/gsm-hat-setup.md`)
 - `gsm_baud` — modem serial speed (default 115200); must match the modem's `AT+IPR` setting
@@ -127,6 +129,8 @@ Key settings:
 - `recording.baseline_frames` — frames averaged into the motion baseline (default 3). Rebuilt after every trigger, and the recorder is blind while it happens
 - `recording.image_interval` — seconds between captures in interval mode
 - `recording.image_quality` — JPEG quality 1–100 (default 75)
+- `recording.preview_path` — write the newest camera frame to this file (e.g. `/run/rodent-client/preview.jpg`, a tmpfs path so it never wears the SD card) so another program can show a live view. Only one process can hold the camera and the recorder must, so others read this instead of opening it. Grayscale JPEG of the luma plane (no colour conversion, ~10 ms per write), written to a temp name and renamed; a failure is swallowed and never stops captures. Default `""` = off
+- `recording.preview_interval` — minimum seconds between preview writes (default 1.0, minimum 0.2) and `recording.preview_quality` — JPEG quality 1–100 (default 60)
 - `recording.image_rotation` — software rotation in degrees clockwise (`0`/`90`/`180`/`270`) to correct how the CSI camera is physically mounted. `rpicam-still` only supports 0/180 in hardware, so 90/270 mounts need this. Unlike a flip, a rotation preserves left/right handedness — important once this feed is paired with the thermal feed (see [Thermal Camera](#thermal-camera))
 - `recording.image_hflip` / `recording.image_vflip` — mirror the visible feed left/right or up/down. A rotation cannot express a mirror, so a feed that arrives mirrored needs this instead. Applied after `image_rotation`, so the axes refer to the upright image
 - `recording.width` / `recording.height` — capture resolution (default 1280×720)

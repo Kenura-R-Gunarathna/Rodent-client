@@ -25,7 +25,7 @@ python3 -m py_compile pi-client/*.py pi-client/thermal/*.py scripts/*.py
 echo "Running offline tests..."
 TEST_LOG="$(mktemp)"
 SKIPPED=""
-for t in test_updater.py test_thermal_geometry.py test_uploader_recovery.py; do
+for t in test_updater.py test_thermal_geometry.py test_uploader_recovery.py test_shared_hardware.py; do
     # `&& rc=0 || rc=$?` rather than a bare call: `set -e` aborts the script on the first
     # non-zero exit, so a plain invocation never reaches the line that inspects the code —
     # which silently turned "skipped" into "build stops here".

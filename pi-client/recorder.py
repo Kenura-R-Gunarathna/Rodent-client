@@ -257,12 +257,22 @@ class CameraStream:
     """
 
     def __init__(self, width, height, fps=15, detection_width=320, detection_height=240,
-                 buffer_s=1.5, stall_warn_s=5.0):
+                 buffer_s=1.5, stall_warn_s=5.0, preview_path='', preview_interval=1.0,
+                 preview_quality=60):
         self.width           = width
         self.height          = height
         self.fps             = fps
         self.detection_size  = (detection_width, detection_height)
         self.stall_warn_s    = stall_warn_s
+
+        # Live preview for OTHER programs on the Pi (the diagnosis console). Only one process
+        # can hold the camera, and this one must (it needs the pre-trigger buffer), so rather
+        # than let a second program fight for the camera it reads this file. Written to a
+        # tmpfs path, never the SD card. Empty path = off, which is the field default.
+        self.preview_path     = str(preview_path or '')
+        self.preview_interval = max(0.2, float(preview_interval))
+        self.preview_quality  = int(preview_quality)
+        self._preview_last    = 0.0
 
         self.available   = False
         # (exposure_ts, main_yuv420 ndarray, lores_y ndarray)
@@ -357,6 +367,7 @@ class CameraStream:
                 with self._cond:
                     self._frames.append((ts, main, lores_y))
                     self._cond.notify_all()
+                self._maybe_write_preview(main)
                 if stalled:
                     logger.info(f"Camera stream recovered after {time.time() - last_ok:.1f}s")
                     stalled = False
@@ -366,6 +377,30 @@ class CameraStream:
                     logger.warning(f"Camera stream stalled for {time.time() - last_ok:.1f}s: {e}")
                     stalled = True
                 time.sleep(0.1)
+
+    def _maybe_write_preview(self, main):
+        """Write the newest frame as a small grayscale JPEG, at most every `preview_interval`.
+
+        Grayscale because the Y plane of the YUV420 `main` stream is already the luma image —
+        no colour conversion, so this costs ~10 ms per write on a Pi 4 and nothing at all when
+        disabled. Written to a temp name and renamed so a reader never sees a half-written file.
+        Any failure here is swallowed: a preview problem must never stop captures."""
+        if not self.preview_path:
+            return
+        now = time.time()
+        if now - self._preview_last < self.preview_interval:
+            return
+        self._preview_last = now
+        try:
+            from PIL import Image
+            y = main[:self.height]
+            tmp = self.preview_path + '.tmp'
+            Path(self.preview_path).parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(y, mode='L').save(tmp, format='JPEG', quality=self.preview_quality)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, self.preview_path)
+        except Exception as e:
+            logger.debug(f"Preview write failed: {e}")
 
     def latest(self, wait_timeout=2.0):
         """Block until at least one frame is buffered, then return the newest."""
@@ -493,6 +528,9 @@ class Recorder:
                 detection_width=self.detection_width, detection_height=self.detection_height,
                 buffer_s=self.camera_buffer_s,
                 stall_warn_s=float(config.get('camera_stall_warn_s', 5.0)),
+                preview_path=config.get('preview_path', ''),
+                preview_interval=float(config.get('preview_interval', 1.0)),
+                preview_quality=int(config.get('preview_quality', 60)),
             )
             if cam.start():
                 self._camera = cam

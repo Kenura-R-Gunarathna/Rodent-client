@@ -6,8 +6,10 @@ Monitors the outbox directory and uploads files to the remote server using
 the SIM800's built-in AT+HTTP stack. No pppd required.
 """
 
+import fcntl
 import json
 import logging
+import os
 import shutil
 import signal
 import subprocess
@@ -75,6 +77,63 @@ class ModemLinkError(Exception):
     """The modem or the serial link to it failed, so we never learned what the server
     thought of the image. Distinct from an HTTP error: the image itself is fine and must
     stay queued, not be parked in failed/ as though the server had rejected it."""
+
+class ModemLock:
+    """Advisory cross-process lock (flock) so a second program on the Pi — the diagnosis console —
+    can use the modem BETWEEN the uploader's jobs instead of needing the uploader stopped.
+
+    Only one program may talk AT commands on the serial line at a time: replies interleave, and
+    an HTTP POST or an SMS text prompt cannot be interrupted by another command. The uploader
+    holds this lock only while it is working (an upload, an SMS check, a bearer retry) and
+    releases it for its idle sleep, which is most of the time. The console takes the same lock
+    for its short signal / GPS / SMS-test commands.
+
+    Never worth a stalled upload: if the lock cannot be had within `wait_s` (a wedged other
+    program), the uploader logs it and carries on without the lock, as it always did.
+    An empty path disables the lock entirely, which is the default — a device that does not run
+    the console behaves exactly as before."""
+
+    def __init__(self, path='', wait_s=60.0):
+        self.path = str(path or '')
+        self.wait_s = float(wait_s)
+        self._fd = None
+
+    def __enter__(self):
+        if not self.path:
+            return self
+        try:
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o666)
+            try:
+                os.chmod(self.path, 0o666)       # the console runs as another user
+            except OSError:
+                pass
+        except OSError as e:
+            logger.warning(f"Modem lock unavailable ({e}); continuing without it")
+            return self
+        deadline = time.time() + self.wait_s
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._fd = fd
+                return self
+            except OSError:
+                if time.time() >= deadline:
+                    logger.warning(f"Modem lock still held by another program after "
+                                   f"{self.wait_s:.0f}s; continuing without it")
+                    os.close(fd)
+                    return self
+                time.sleep(0.1)
+
+    def __exit__(self, *exc):
+        if self._fd is not None:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = None
+        return False
+
 
 # Keys settable via SMS. (json_section, type, requires_recorder_restart)
 # section=None means top-level in client.json; 'recording' means the recording sub-dict.
@@ -815,6 +874,8 @@ class Uploader:
         self.max_retries   = int(config.get('max_retries', 3))
         self.retry_delay   = int(config.get('retry_delay', 60))
         self.poll_interval = int(config.get('poll_interval', 10))
+        # Optional lock file shared with the diagnosis console (see ModemLock). "" = off.
+        self._modem_lock = ModemLock(config.get('modem_lock_path', ''))
 
         # Self-update, on by default. The device has no inbound path at all, so without this the
         # only way to change its code is a site visit. The safety is not in withholding the
@@ -1289,7 +1350,13 @@ class Uploader:
     def run(self):
         self.modem.open()
         try:
-            while not STOP_FLAG and not self.modem.initialize():
+            # The lock is held for the whole start-up sequence except the retry sleep, so the
+            # console never talks to a modem that is half way through initialisation.
+            while True:
+                with self._modem_lock:
+                    initialised = STOP_FLAG or self.modem.initialize()
+                if initialised:
+                    break
                 logger.info("Modem init failed, retrying in 15s...")
                 time.sleep(15)
 
@@ -1298,25 +1365,29 @@ class Uploader:
             # main loop, so SMS was never polled — the one channel that does not need GPRS went
             # silent exactly when it was needed to diagnose why. Carry on without a bearer instead:
             # uploads wait, SMS still answers, and the bearer is retried with backoff.
-            self._bearer_ok = self.modem.bearer_open()
+            with self._modem_lock:
+                self._bearer_ok = self.modem.bearer_open()
             if not self._bearer_ok:
                 logger.error("Could not open GPRS bearer — continuing so SMS still works, "
                              "and retrying in the background")
 
             logger.info(f"Uploader running (bearer {'up' if self._bearer_ok else 'DOWN'}).")
             while not STOP_FLAG:
-                processed = self._process_oldest() if self._bearer_ok else False
-                if self._link_failures:
-                    self._recover_link()
-                else:
-                    self._check_sms()
-                    # Only with the queue drained and the link healthy. An update check costs a
-                    # round trip and a download costs ~20s of a link that moves ~1.8KB/s, so it
-                    # must never come at the expense of a backlog of captures.
-                    if not processed:
-                        self._maybe_update()
-                if not self._bearer_ok:
-                    self._retry_bearer()
+                # Everything that touches the modem happens inside the lock; the sleep below
+                # does not, so another program gets the modem whenever the uploader is idle.
+                with self._modem_lock:
+                    processed = self._process_oldest() if self._bearer_ok else False
+                    if self._link_failures:
+                        self._recover_link()
+                    else:
+                        self._check_sms()
+                        # Only with the queue drained and the link healthy. An update check
+                        # costs a round trip and a download costs ~20s of a link that moves
+                        # ~1.8KB/s, so it must never come at the expense of a backlog of captures.
+                        if not processed:
+                            self._maybe_update()
+                    if not self._bearer_ok:
+                        self._retry_bearer()
                 time.sleep(2 if processed else self.poll_interval)
 
             logger.info("Uploader stopping.")
