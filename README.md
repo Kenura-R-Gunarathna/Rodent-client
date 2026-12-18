@@ -2,6 +2,13 @@
 
 Runs on a Raspberry Pi. Captures images (on motion or on a timer), uploads them to the server over a SIM868/SIM800C GSM modem, and exposes a local web dashboard for management.
 
+> **About this fork** (`Kenura-R-Gunarathna/Rodent-client`, branch `feat/shared-camera-modem`). It is the maintainer's code plus one opt-in change so another program on the Pi — the RodentCam diagnosis console — can use the camera and modem **without stopping** the recorder and uploader. Both settings default to off, so a device that does not run the console behaves exactly as upstream:
+>
+> - `recording.preview_path` — the recorder also writes its newest frame to this file (about once a second, tmpfs) so others can show a live view; see [Configuration → Recording](#configuration).
+> - `modem_lock_path` — the uploader holds an `flock` only while it works and releases it for its idle sleep; the other program takes the same lock for short commands. A wedged other program can never stall an upload (the uploader proceeds after 60 s).
+>
+> Offline tests: `test_shared_hardware.py` (13 checks, in the build gate). Not published as an update bundle, and **not verified on a field unit's 2G link**. On a unit that runs this fork, set `update_enabled` to `false`, because a self-update from the upstream server would replace these changes. To move a Pi onto the fork: `git remote rename origin upstream && git remote add origin <fork url> && git fetch origin feat/shared-camera-modem && git checkout -B feat/shared-camera-modem origin/feat/shared-camera-modem` in `/opt/Rodent-client` (runtime files `config/client.json`, `config/webui.env`, `data/` and `venv/` are git-ignored and untouched). After an unclean power cut, check `git fsck` and delete `pi-client/__pycache__` (truncated caches can make a module import as empty).
+
 ## First-time setup
 
 Clone or copy this repo onto the Pi, then run the installer as root from the project directory:
